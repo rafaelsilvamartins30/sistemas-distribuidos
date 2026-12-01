@@ -66,12 +66,13 @@ echo "=== 3. Three healthy web-bff pods ==="
 kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=web-bff -o wide
 
 SINCE_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 sleep 1
 
 echo ""
 echo "=== 4. Sending 18 requests via Ingress -> Gateway -> Web BFF ==="
 for i in $(seq 1 18); do
-  curl -fsS -H "Authorization: Bearer $TOKEN" "$INGRESS_URL/api/v1/web/events?page=0&size=2&req=$i" >/dev/null
+  curl -fsS -H "Authorization: Bearer $TOKEN" "$INGRESS_URL/api/v1/web/events?page=0&size=2&scaleRun=$RUN_ID&req=$i" >/dev/null
 done
 
 echo ""
@@ -82,10 +83,14 @@ while IFS= read -r pod_name; do
 done < <(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=web-bff -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
 
 PODS_HIT=0
+TOTAL_HITS=0
 for pod in "${PODS[@]}"; do
-  count="$(kubectl -n "$NAMESPACE" logs "$pod" --since-time="$SINCE_TIME" | grep -c '"/api/v1/web/events' || true)"
+  logs="$(kubectl -n "$NAMESPACE" logs "$pod" --since-time="$SINCE_TIME")"
+  matching="$(printf '%s\n' "$logs" | grep -F "scaleRun=$RUN_ID&req=" | grep -F '"msg":"incoming request"' || true)"
+  count="$(printf '%s\n' "$matching" | grep -c . || true)"
   echo "Pod $pod handled $count requests:"
-  kubectl -n "$NAMESPACE" logs "$pod" --since-time="$SINCE_TIME" | grep '"/api/v1/web/events' | head -n 2 || true
+  printf '%s\n' "$matching" | sed -n '1,2p'
+  TOTAL_HITS=$((TOTAL_HITS + count))
   if (( count > 0 )); then
     PODS_HIT=$((PODS_HIT + 1))
   fi
@@ -94,6 +99,10 @@ done
 echo "Distinct web-bff pods that served traffic: ${PODS_HIT}/${#PODS[@]}"
 if (( PODS_HIT < 2 )); then
   echo "ERROR: Traffic was not distributed across multiple pods!" >&2
+  exit 1
+fi
+if (( TOTAL_HITS != 18 )); then
+  echo "ERROR: Expected exactly 18 matching requests, found $TOTAL_HITS." >&2
   exit 1
 fi
 

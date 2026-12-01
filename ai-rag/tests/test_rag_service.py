@@ -11,12 +11,14 @@ from qdrant_client import QdrantClient
 from unir_rag.api import create_app
 from unir_rag.auth import IdentityProviderUnavailable, InvalidAccessToken
 from unir_rag.chain import (
+    GeminiLangChainGenerator,
     LlmGenerationResult,
     NonRetryableLlmError,
     TransientLlmError,
 )
 from unir_rag.config import RagConfig, estimate_cost_usd
 from unir_rag.ingestion import DeterministicMultilingualEmbeddings
+from unir_rag.tools import build_search_live_events_tool
 from unir_rag.unir_client import UnirEngagementClient
 
 SAMPLE_EVENTS: list[dict[str, Any]] = [
@@ -186,20 +188,39 @@ class DeterministicFakeGeminiGenerator:
         self.always_fail_transient = always_fail_transient
         self.fail_non_retryable = fail_non_retryable
         self.calls = 0
+        self.bound_tool_names: list[str] = []
 
     @property
     def model_name(self) -> str:
         return "gemini-2.5-flash"
 
     def generate(
-        self, system_prompt: str, user_prompt: str, timeout_seconds: float
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float,
+        tools: list[Any] | None = None,
     ) -> LlmGenerationResult:
         _ = (system_prompt, timeout_seconds)
         self.calls += 1
+        self.bound_tool_names = [tool.name for tool in (tools or [])]
         if self.fail_non_retryable:
             raise NonRetryableLlmError("GEMINI_API_KEY is invalid or missing")
         if self.always_fail_transient or self.calls <= self.fail_transient_times:
             raise TransientLlmError(f"Simulated transient Gemini timeout on attempt #{self.calls}")
+
+        tool_results: list[dict[str, Any]] = []
+        if tools:
+            raw = tools[0].invoke(
+                {
+                    "query": None,
+                    "category": None,
+                    "free_only": "gratuit" in user_prompt.lower(),
+                    "max_results": 5,
+                }
+            )
+            if isinstance(raw, list):
+                tool_results = [item for item in raw if isinstance(item, dict)]
 
         if "<contexto_recuperado>" not in user_prompt:
             text = (
@@ -224,6 +245,7 @@ class DeterministicFakeGeminiGenerator:
             completion_tokens=60,
             total_tokens=220,
             model_name=self.model_name,
+            tool_results=tool_results,
         )
 
 
@@ -435,6 +457,7 @@ def test_rag_query_and_langchain_live_events_tool() -> None:
     assert all(item["registrationMode"] == "INTERNAL_FREE" for item in body["live_tool_results"])
     assert body["estimated_cost_usd"] == estimate_cost_usd(160, 60)
     assert fake_llm.calls == 1
+    assert fake_llm.bound_tool_names == ["search_live_events"]
 
     tool_resp = client.get(
         "/api/v1/rag/tools/live-events?q=software&free_only=true",
@@ -485,6 +508,8 @@ def test_gemini_unavailability_triggers_explicit_fallback_with_retrieved_sources
     assert data["fallback_used"] is True
     assert data["attempts"] == 3
     assert "AVISO DE FALLBACK" in data["answer"]
+    assert data["fallback_reason"] == "provedor temporariamente indisponível"
+    assert "Transient" not in data["answer"]
     assert len(data["sources"]) > 0
     assert data["estimated_cost_usd"] == 0.0
 
@@ -501,6 +526,7 @@ def test_academic_evaluation_compares_five_questions_baseline_vs_rag() -> None:
     assert eval_resp.status_code == 200
     report = eval_resp.json()
     assert report["questionCount"] == 5
+    assert report["pricingReference"]["model"] == "gemini-2.5-flash"
     assert len(report["comparisons"]) == 5
 
     for comp in report["comparisons"]:
@@ -509,6 +535,8 @@ def test_academic_evaluation_compares_five_questions_baseline_vs_rag() -> None:
         assert comp["rag"]["mode"] == "rag"
         assert len(comp["rag"]["retrieved_sources"]) > 0
         assert comp["rag"]["cited_source_ids_count"] >= 1
+        assert "Factualidade não avaliada automaticamente" in comp["rag"]["factual_analysis"]
+        assert "não comprova suporte factual" in comp["rag"]["unsupported_or_missing_evidence_note"]
 
 
 def test_extract_response_text_handles_gemini_3_content_blocks() -> None:
@@ -525,3 +553,66 @@ def test_extract_response_text_handles_gemini_3_content_blocks() -> None:
         )
         == "Linha 1\nLinha 2"
     )
+
+
+def test_gemini_generator_binds_tools_and_executes_single_tool_round() -> None:
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langchain_core.runnables import RunnableLambda
+
+    class FakeChatModel:
+        def __init__(self) -> None:
+            self.bound_names: list[str] = []
+            self.final_messages: list[Any] = []
+
+        def bind_tools(self, tools: list[Any]) -> RunnableLambda[Any, AIMessage]:
+            self.bound_names = [t.name for t in tools]
+
+            def _first_call(prompt_value: Any) -> AIMessage:
+                assert len(prompt_value.to_messages()) == 2
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_live_1",
+                            "name": "search_live_events",
+                            "args": {"query": "software", "free_only": True, "max_results": 5},
+                        }
+                    ],
+                    usage_metadata={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                )
+
+            return RunnableLambda(_first_call)
+
+        def invoke(self, messages: list[Any]) -> AIMessage:
+            self.final_messages = messages
+            return AIMessage(
+                content="Encontrado [ID: fcbeea6b-369a-5e58-aa9a-0e5e366340f3].",
+                usage_metadata={"input_tokens": 180, "output_tokens": 30, "total_tokens": 210},
+            )
+
+    fake_model = FakeChatModel()
+    generator = GeminiLangChainGenerator(api_key="test-key", model_name="gemini-3.5-flash")
+    generator._build_chat_model = lambda _timeout: fake_model  # type: ignore[method-assign]
+
+    tool = build_search_live_events_tool(
+        build_mock_engagement_client(),
+        "valid.jwt.token",
+    )
+    result = generator.generate(
+        system_prompt="Use search_live_events quando necessário.",
+        user_prompt="Quais eventos gratuitos de software existem?",
+        timeout_seconds=10.0,
+        tools=[tool],
+    )
+
+    assert fake_model.bound_names == ["search_live_events"]
+    assert any(
+        isinstance(msg, ToolMessage) and msg.tool_call_id == "call_live_1"
+        for msg in fake_model.final_messages
+    )
+    assert len(result.tool_results) == 1
+    assert result.tool_results[0]["id"] == "fcbeea6b-369a-5e58-aa9a-0e5e366340f3"
+    assert result.prompt_tokens == 280
+    assert result.completion_tokens == 50
+    assert result.total_tokens == 330
+    assert "fcbeea6b-369a-5e58-aa9a-0e5e366340f3" in result.text

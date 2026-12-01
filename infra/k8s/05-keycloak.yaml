@@ -89,6 +89,13 @@ spec:
               mountPath: /opt/keycloak/data/import/unir-realm.json
               subPath: unir-realm.json
               readOnly: true
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 9000
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 48
           readinessProbe:
             httpGet:
               path: /health/ready

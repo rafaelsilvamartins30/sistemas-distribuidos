@@ -7,9 +7,9 @@ from dataclasses import dataclass
 
 DEFAULT_EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_EMBEDDING_DIMENSION = 384
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
-# Reference pricing for Gemini Flash (USD per 1,000,000 tokens).
+# Static reference pricing for Gemini Flash family (USD per 1,000,000 tokens).
 GEMINI_FLASH_INPUT_USD_PER_1M = 0.15
 GEMINI_FLASH_OUTPUT_USD_PER_1M = 0.60
 
@@ -86,7 +86,7 @@ class RagConfig:
 
 
 def estimate_cost_usd(prompt_tokens: int, completion_tokens: int) -> float:
-    """Calculate estimated operation cost in USD using Gemini 2.5 Flash reference rates."""
+    """Calculate estimated operation cost in USD using static Gemini Flash reference rates."""
     input_cost = (max(0, prompt_tokens) / 1_000_000.0) * GEMINI_FLASH_INPUT_USD_PER_1M
     output_cost = (max(0, completion_tokens) / 1_000_000.0) * GEMINI_FLASH_OUTPUT_USD_PER_1M
     return round(input_cost + output_cost, 8)

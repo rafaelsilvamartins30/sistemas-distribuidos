@@ -14,8 +14,9 @@ Serviço de domínio responsável pelo **ciclo de vida de cobranças e estornos*
    - Ele gera códigos e recibos fictícios de forma determinística (chave de idempotência = `registrationId`), **não chama nenhum banco ou PSP externo** e **não movimenta dinheiro real**.
    - A confirmação do pagamento ocorre por ação explícita do usuário em `POST /api/v1/payments/{registrationId}/confirm` (habilitada somente quando `PAYMENT_ENV=local|test` e `PAYMENT_SIMULATED_CONFIRMATION_ENABLED=true`).
 2. **Event Sourcing + Projeção + Outbox na mesma transação:**
-   - Toda mudança de estado (`ChargeCreated`, `PaymentConfirmed`, `PaymentExpired`, `RefundRequested`, `RefundSucceeded`, `RefundFailed`) é gravada de forma *append-only* no Event Store PostgreSQL.
-   - Na mesma transação ACID, atualiza a tabela de leitura `charge_projections`, grava a mensagem de saída em `payment_outbox` e registra `messageId` em `processed_messages` (garantindo idempotência contra redelivery).
+   - As transições financeiras são gravadas de forma *append-only* no PostgreSQL. O histórico inclui criação, confirmação, expiração, cancelamento e resultados de estorno.
+   - A transação que grava o evento também atualiza `charge_projections` e grava a mensagem de integração quando aplicável. Os consumidores registram os identificadores processados para tratar reentregas.
+   - `Store.RebuildProjection` reconstrói a projeção em ordem de versão por agregado. `TestRebuildProjectionPostgres` compara as projeções e o histórico em sete estados em banco isolado, indicado por `UNIR_PAYMENT_REPLAY_TEST_DATABASE_URL`. A validação cobre cancelamento, expiração, falha do provedor e retentativa de estorno. O projeto ainda não expõe um comando de rebuild para operação concorrente.
 3. **Participação na Saga Coreografada (pagamento e estorno):**
    - Consome `RegistrationPaymentRequested` v1 da fila `payment.registration-requests` (criando cobrança `PENDING` ou `EXPIRED` se `paymentDeadlineAt` já venceu).
    - Publica `PaymentConfirmed` v1 (`payment.charge.confirmed.v1`) quando confirmado.
