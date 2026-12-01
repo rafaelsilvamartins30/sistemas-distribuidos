@@ -263,9 +263,24 @@ wait_for_rollout() {
 apply_namespace_config_and_secrets() {
   kubectl apply -f "$ROOT/infra/k8s/00-namespace.yaml"
   kubectl apply -f "$ROOT/infra/k8s/01-configmaps.yaml"
-  local rag_config_patch
-  rag_config_patch="$(RAG_SYNC_CLIENT_ID="$RAG_SYNC_CLIENT_ID" python3 -c 'import json,os; print(json.dumps({"data":{"RAG_SYNC_CLIENT_ID":os.environ["RAG_SYNC_CLIENT_ID"]}}))')"
-  kubectl -n "$NAMESPACE" patch configmap unir-common-config --type merge -p "$rag_config_patch"
+  local common_config_patch
+  common_config_patch="$(python3 - "$INGRESS_PORT" "$RAG_SYNC_CLIENT_ID" <<'PY'
+import json, sys
+
+port, rag_client = sys.argv[1:]
+web = f"http://localhost:{port}"
+print(json.dumps({"data": {
+    "RAG_SYNC_CLIENT_ID": rag_client,
+    "KC_HOSTNAME": web,
+    "KEYCLOAK_ISSUER_URI": f"{web}/realms/unir",
+    "WEB_ORIGIN": web,
+    "ADMIN_WEB_ORIGIN": f"http://admin.localhost:{port}",
+    "VITE_KEYCLOAK_URL": web,
+    "VITE_GATEWAY_URL": web,
+}}))
+PY
+)"
+  kubectl -n "$NAMESPACE" patch configmap unir-common-config --type merge -p "$common_config_patch"
 
   kubectl -n "$NAMESPACE" create configmap unir-keycloak-realm \
     --from-file=unir-realm.json="$ROOT/config/keycloak/unir-realm.json" \
@@ -310,12 +325,12 @@ provision_keycloak_and_accounts() {
   echo "Configuring Keycloak realm profile and OIDC client redirect URIs..."
   kubectl -n "$NAMESPACE" exec -i deploy/keycloak -- sh -c "cat > /tmp/user-profile.json" < "$ROOT/config/keycloak/user-profile.json"
   kubectl -n "$NAMESPACE" exec -i deploy/keycloak -- sh -c "cat > /tmp/apply-user-profile.sh && chmod +x /tmp/apply-user-profile.sh" < "$ROOT/config/keycloak/apply-user-profile.sh"
-  kubectl -n "$NAMESPACE" exec deploy/keycloak -- sh -c '
+  kubectl -n "$NAMESPACE" exec deploy/keycloak -- env "UNIR_INGRESS_PORT=$INGRESS_PORT" sh -c '
     sed "s|/config/user-profile.json|/tmp/user-profile.json|g" /tmp/apply-user-profile.sh > /tmp/run-profile.sh
     chmod +x /tmp/run-profile.sh
     KEYCLOAK_ADMIN_USERNAME="$KC_BOOTSTRAP_ADMIN_USERNAME" \
     KEYCLOAK_ADMIN_PASSWORD="$KC_BOOTSTRAP_ADMIN_PASSWORD" \
-    WEB_PORT=18080 \
+    WEB_PORT="$UNIR_INGRESS_PORT" \
     ADMIN_WEB_PORT=15175 \
     RECOVERY_CODES_ENABLED=true \
     /bin/sh /tmp/run-profile.sh
@@ -326,8 +341,8 @@ provision_keycloak_and_accounts() {
     "$KCADM" config credentials --config "$CFG" --server http://localhost:8080 --realm master --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null
     CID=$("$KCADM" get clients --config "$CFG" -r unir -q clientId=unir-web --fields id --format csv --noquotes | head -n 1)
     "$KCADM" update "clients/$CID" --config "$CFG" -r unir \
-      -s '\''redirectUris=["http://localhost:18080/*","http://admin.localhost:18080/*","http://localhost:15173/*","http://localhost:15175/*"]'\'' \
-      -s '\''webOrigins=["http://localhost:18080","http://admin.localhost:18080","http://localhost:15173","http://localhost:15175"]'\'' \
+      -s "redirectUris=[\"http://localhost:$UNIR_INGRESS_PORT/*\",\"http://admin.localhost:$UNIR_INGRESS_PORT/*\",\"http://localhost:15173/*\",\"http://localhost:15175/*\"]" \
+      -s "webOrigins=[\"http://localhost:$UNIR_INGRESS_PORT\",\"http://admin.localhost:$UNIR_INGRESS_PORT\",\"http://localhost:15173\",\"http://localhost:15175\"]" \
       -s directAccessGrantsEnabled=true
   '
 
@@ -424,17 +439,26 @@ rebuild_event_projection() {
 sync_rag_index() {
   echo "Indexing active Engagement events and opportunities into Qdrant..."
   kubectl -n "$NAMESPACE" exec deploy/ai-rag -- python -c '
-import json, os, urllib.request
+import json, os, time, urllib.error, urllib.request
 request = urllib.request.Request(
     "http://localhost:8090/api/v1/rag/ingest",
     method="POST",
     headers={"X-RAG-Sync-Token": os.environ["RAG_SYNC_TOKEN"]},
 )
-with urllib.request.urlopen(request, timeout=180) as response:
-    result = json.load(response)
-print(json.dumps({key: result[key] for key in (
-    "events_indexed", "opportunities_indexed", "stale_points_removed", "collection_point_count"
-)}))
+last_error = None
+for attempt in range(1, 7):
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            result = json.load(response)
+        print(json.dumps({key: result[key] for key in (
+            "events_indexed", "opportunities_indexed", "stale_points_removed", "collection_point_count"
+        )}))
+        raise SystemExit(0)
+    except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+        last_error = exc
+        if attempt == 6:
+            raise
+        time.sleep(5)
 '
 }
 
@@ -456,7 +480,7 @@ main() {
 
   echo "Applying Keycloak manifest..."
   kubectl apply -f "$ROOT/infra/k8s/05-keycloak.yaml"
-  wait_for_rollout keycloak 240s
+  wait_for_rollout keycloak 360s
 
   provision_keycloak_and_accounts
 

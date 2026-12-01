@@ -7,9 +7,24 @@ cd "$ROOT"
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 NAMESPACE="unir"
 INGRESS_URL="http://localhost:${UNIR_K8S_PORT:-18080}"
+EXPECTED_CONTEXT="kind-${UNIR_KIND_CLUSTER:-unir-local}"
+BROKER_INTERRUPTED=false
+
+restore_broker() {
+  if [[ "$BROKER_INTERRUPTED" == true ]]; then
+    kubectl -n "$NAMESPACE" scale deploy/rabbitmq --replicas=1
+    kubectl -n "$NAMESPACE" rollout status deploy/rabbitmq --timeout=120s
+    BROKER_INTERRUPTED=false
+  fi
+}
+trap restore_broker EXIT
 
 MONGODB_USERNAME="$(kubectl -n "$NAMESPACE" get secret unir-mongodb-credentials -o jsonpath='{.data.MONGODB_USERNAME}' | python3 -c 'import base64,sys; print(base64.b64decode(sys.stdin.read()).decode())')"
 MONGODB_PASSWORD="$(kubectl -n "$NAMESPACE" get secret unir-mongodb-credentials -o jsonpath='{.data.MONGODB_PASSWORD}' | python3 -c 'import base64,sys; print(base64.b64decode(sys.stdin.read()).decode())')"
+
+now_ms() {
+  python3 -c 'import time; print(time.time_ns() // 1_000_000)'
+}
 
 mongo_event() {
   local event_id="$1"
@@ -114,9 +129,12 @@ STUDENT_TOKEN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["stu
 ADMIN_TOKEN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["admin"])' "$TOKENS_JSON")"
 echo "Student and Admin JWT tokens issued by Keycloak."
 
+if [[ "${UNIR_VERIFY_CQRS_ONLY:-false}" != true ]]; then
 echo ""
 echo "=== 4. Validating Qdrant-backed RAG through Gateway -> Web BFF ==="
 RAG_READY="$(kubectl -n "$NAMESPACE" exec deploy/ai-rag -- python -c 'import json,urllib.request; print(json.dumps(json.load(urllib.request.urlopen("http://localhost:8090/health/ready", timeout=10))))')"
+GEMINI_CONFIGURED="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"] == "ok" and d["indexedPoints"] > 0, d; print(str(d["geminiConfigured"]).lower())' "$RAG_READY")"
+if [[ "$GEMINI_CONFIGURED" == false || "${UNIR_VERIFY_REMOTE_RAG:-false}" == true ]]; then
 RAG_QUERY="$(curl -fsS -X POST -H "Authorization: Bearer $STUDENT_TOKEN" -H 'Content-Type: application/json' \
   --data '{"question":"Quais eventos acadêmicos estão disponíveis?","top_k":5}' \
   "$INGRESS_URL/api/v1/web/rag/query")"
@@ -135,6 +153,9 @@ print("Qdrant indexed points:", ready["indexedPoints"])
 print("RAG sources:", [(source["source_type"], source["record_id"]) for source in sources])
 print("RAG generation:", result["generation_status"], "Gemini configured:", ready["geminiConfigured"])
 ' "$RAG_READY" "$RAG_QUERY"
+else
+  echo "Qdrant is ready and indexed. Skipping the Gemini-backed request; set UNIR_VERIFY_REMOTE_RAG=true to opt in."
+fi
 
 SYNC_TOKEN="$(kubectl -n "$NAMESPACE" get secret unir-rag-credentials -o jsonpath='{.data.RAG_SYNC_TOKEN}' | python3 -c 'import base64,sys; print(base64.b64decode(sys.stdin.read()).decode())')"
 INVALID_JWT_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
@@ -159,6 +180,7 @@ echo "=== 5. Validating Gateway -> Web BFF -> Campus & Admin BFF -> Campus ==="
 curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/me" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("Student Profile:", d["id"], d["name"], d["course"])'
 curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$INGRESS_URL/api/v1/admin/me" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("Admin Profile via Admin BFF:", d["id"], d["name"])'
 curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/departments" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("Campus Departments count:", len(d.get("items", d if isinstance(d, list) else [])))'
+fi
 
 echo ""
 echo "=== 6. Validating PostgreSQL -> Outbox -> RabbitMQ -> MongoDB CQRS lifecycle ==="
@@ -200,19 +222,41 @@ print(json.dumps({
 }))
 PY
 )"
+if [[ "${UNIR_VERIFY_BROKER_OUTAGE:-false}" == true ]]; then
+  [[ "$(kubectl config current-context)" == "$EXPECTED_CONTEXT" ]]
+  [[ "$(kubectl -n "$NAMESPACE" get deploy/rabbitmq -o jsonpath='{.spec.replicas}')" == 1 ]]
+  BROKER_INTERRUPTED=true
+  kubectl -n "$NAMESPACE" scale deploy/rabbitmq --replicas=0
+  kubectl -n "$NAMESPACE" rollout status deploy/rabbitmq --timeout=120s
+fi
+CREATE_STARTED_MS="$(now_ms)"
 CREATE_RESPONSE="$(curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
   --data "$CREATE_BODY" "$INGRESS_URL/api/v1/web/events")"
+CREATE_DONE_MS="$(now_ms)"
 CQRS_EVENT_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$CREATE_RESPONSE")"
 INITIAL_TITLE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["title"])' "$CREATE_RESPONSE")"
-CREATE_STARTED_MS="$(python3 -c 'import datetime,json,re,sys; value=json.loads(sys.argv[1])["createdAt"].replace("Z","+00:00"); value=re.sub(r"(\.\d{6})\d+(?=[+-]\d{2}:\d{2}$)",r"\1",value); print(int(datetime.datetime.fromisoformat(value).timestamp()*1000))' "$CREATE_RESPONSE")"
 POSTGRES_EVENT="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
   "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
 [[ "$POSTGRES_EVENT" == "0|ACTIVE" ]]
+if [[ "$BROKER_INTERRUPTED" == true ]]; then
+  OUTBOX_ID="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
+    "SELECT id FROM outbox_events WHERE aggregate_id='$CQRS_EVENT_ID' AND event_type='EventProjectionCreated' AND published_at IS NULL;")"
+  [[ "$OUTBOX_ID" =~ ^[0-9a-f-]{36}$ ]]
+  [[ -z "$(mongo_event "$CQRS_EVENT_ID")" ]]
+  echo "Broker stopped: PostgreSQL event committed, Outbox $OUTBOX_ID pending, MongoDB projection absent."
+  restore_broker
+fi
 wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionCreated"
+if [[ -n "${OUTBOX_ID:-}" ]]; then
+  RECOVERED_OUTBOX="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
+    "SELECT count(*) FROM outbox_events WHERE id='$OUTBOX_ID' AND published_at IS NOT NULL;")"
+  [[ "$RECOVERED_OUTBOX" == 1 ]]
+  echo "Broker recovered: same Outbox row $OUTBOX_ID marked published."
+fi
 INITIAL_PROJECTION="$(wait_for_projection "$CQRS_EVENT_ID" 0 ACTIVE "$INITIAL_TITLE")"
-INITIAL_PROJECTED_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+INITIAL_PROJECTED_MS="$(now_ms)"
 echo "Created event in PostgreSQL and MongoDB: $CQRS_EVENT_ID"
-echo "Create-to-projection latency: $((INITIAL_PROJECTED_MS - CREATE_STARTED_MS)) ms"
+echo "CQRS POST http_ms=$((CREATE_DONE_MS - CREATE_STARTED_MS)) observed_mongo_ms=$((INITIAL_PROJECTED_MS - CREATE_STARTED_MS))"
 
 QUEUE_STATS="$(kubectl -n "$NAMESPACE" exec deploy/rabbitmq -- rabbitmqctl list_queues name messages consumers)"
 printf '%s\n' "$QUEUE_STATS" | python3 -c '
@@ -225,59 +269,80 @@ print("RabbitMQ event-projection queue drained with consumers:", queue[2])
 '
 
 UPDATED_TITLE="$INITIAL_TITLE — atualizado"
-UPDATE_STARTED_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+UPDATE_STARTED_MS="$(now_ms)"
 curl -fsS -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
   --data "$(python3 -c 'import json,sys; print(json.dumps({"title":sys.argv[1]}))' "$UPDATED_TITLE")" \
   "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" >/dev/null
+UPDATE_DONE_MS="$(now_ms)"
 UPDATED_POSTGRES="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
   "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
 [[ "$UPDATED_POSTGRES" == "1|ACTIVE" ]]
 wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionUpdated"
 wait_for_projection "$CQRS_EVENT_ID" 1 ACTIVE "$UPDATED_TITLE" >/dev/null
-UPDATED_PROJECTED_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-echo "Update-to-projection latency: $((UPDATED_PROJECTED_MS - UPDATE_STARTED_MS)) ms"
+UPDATED_PROJECTED_MS="$(now_ms)"
+echo "CQRS PATCH http_ms=$((UPDATE_DONE_MS - UPDATE_STARTED_MS)) observed_mongo_ms=$((UPDATED_PROJECTED_MS - UPDATE_STARTED_MS))"
 
 curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" | python3 -c \
   'import json,sys; d=json.load(sys.stdin); assert d["title"].endswith("— atualizado"); print("Projected event detail verified:", d["id"], d["status"])'
 
+CANCEL_STARTED_MS="$(now_ms)"
 curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
   "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" >/dev/null
+CANCEL_DONE_MS="$(now_ms)"
 CANCELLED_POSTGRES="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
   "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
 [[ "$CANCELLED_POSTGRES" == "2|CANCELLED" ]]
 wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionCancelled"
 wait_for_projection "$CQRS_EVENT_ID" 2 CANCELLED "$UPDATED_TITLE" >/dev/null
+CANCEL_PROJECTED_MS="$(now_ms)"
+echo "CQRS DELETE http_ms=$((CANCEL_DONE_MS - CANCEL_STARTED_MS)) observed_mongo_ms=$((CANCEL_PROJECTED_MS - CANCEL_STARTED_MS))"
+kubectl -n "$NAMESPACE" logs deploy/engagement --since=15m | grep -F "Projected event $CQRS_EVENT_ID " || true
 curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" | python3 -c \
   'import json,sys; d=json.load(sys.stdin); assert d["status"] == "CANCELLED"; print("Historical detail retained after cancellation:", d["id"], d["status"])'
 curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events?page=0&size=100" | python3 -c \
   'import json,sys; event_id=sys.argv[1]; d=json.load(sys.stdin); assert all(item["id"] != event_id for item in d["items"]); print("Cancelled event excluded from active list")' "$CQRS_EVENT_ID"
+if [[ "${UNIR_VERIFY_CQRS_ONLY:-false}" == true ]]; then
+  exit 0
+fi
 
 echo ""
 echo "=== 7. Validating Gateway -> Web BFF -> Engagement (Events listing & Registration) ==="
-FREE_EVENT_ID="ee7dfbd1-214e-55e6-8f1d-27b0b1a20131"
+FREE_EVENT_BODY="$(python3 -c '
+import json, sys
+body = json.loads(sys.argv[1])
+body.update(title=body["title"] + " — presença", attendanceEnabled=True, attendanceMode="ORGANIZER_SCANS_PARTICIPANT")
+print(json.dumps(body))
+' "$CREATE_BODY")"
+FREE_EVENT_RESPONSE="$(curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  --data "$FREE_EVENT_BODY" "$INGRESS_URL/api/v1/web/events")"
+FREE_EVENT_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$FREE_EVENT_RESPONSE")"
 curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events?page=0&size=5" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("Total discoverable events:", d["totalElements"])'
 
-REG_RESPONSE="$(curl -sS -w '\n%{http_code}' -X POST -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events/$FREE_EVENT_ID/registrations")"
-REG_HTTP_CODE="${REG_RESPONSE##*$'\n'}"
-REG_BODY="${REG_RESPONSE%$'\n'*}"
-echo "POST /api/v1/web/events/$FREE_EVENT_ID/registrations returned HTTP $REG_HTTP_CODE"
-python3 -c '
+REG_BODY="$(curl -fsS -X POST -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events/$FREE_EVENT_ID/registrations")"
+REG_ID="$(python3 -c '
 import json, sys
 payload = json.loads(sys.argv[1])
-safe = {key: payload[key] for key in ("id", "eventId", "status") if key in payload}
-print("Registration response:", safe)
-' "$REG_BODY"
-echo ""
-[[ "$REG_HTTP_CODE" == "201" || "$REG_HTTP_CODE" == "409" ]]
+assert payload["status"] == "CONFIRMED", payload
+print(payload["id"])
+' "$REG_BODY")"
+echo "Confirmed free registration: $REG_ID"
 
 echo ""
 echo "=== 8. Validating RabbitMQ Outbox -> Access Attendance Synchronization ==="
-sleep 2
-curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/attendance/me?eventId=$FREE_EVENT_ID" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("Access attendance entry:", d["eventId"], d["status"])'
+ATTENDANCE=""
+for attempt in $(seq 1 30); do
+  if ATTENDANCE="$(curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" \
+    "$INGRESS_URL/api/v1/web/attendance/me?eventId=$FREE_EVENT_ID" 2>/dev/null)"; then
+    break
+  fi
+  sleep 0.5
+done
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["eventId"] == sys.argv[2] and d["status"] == "ELIGIBLE", d; print("Access attendance entry:", d["eventId"], d["status"])' "$ATTENDANCE" "$FREE_EVENT_ID"
 
 echo ""
 echo "=== 9. Validating Stateful Persistence Across Database Pod Restart ==="
 OLD_DB_POD="$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=engagement-db -o jsonpath='{.items[0].metadata.name}')"
+[[ "$(kubectl config current-context)" == "$EXPECTED_CONTEXT" ]]
 echo "Deleting engagement-db pod $OLD_DB_POD..."
 kubectl -n "$NAMESPACE" delete pod "$OLD_DB_POD" --wait=true
 sleep 2
@@ -285,10 +350,10 @@ kubectl -n "$NAMESPACE" wait --for=condition=Ready pod -l app.kubernetes.io/name
 NEW_DB_POD="$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=engagement-db -o jsonpath='{.items[0].metadata.name}')"
 echo "New engagement-db pod is Ready: $NEW_DB_POD (previous: $OLD_DB_POD)"
 
-curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/me/activities" | python3 -c '
+curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/me/activities?eventId=$FREE_EVENT_ID" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-items = [item for item in d["items"] if item["eventId"] == "ee7dfbd1-214e-55e6-8f1d-27b0b1a20131"]
+items = [item for item in d["items"] if item["id"] == sys.argv[1] and item["status"] == "CONFIRMED"]
 assert items, "Registration not found after engagement-db pod restart!"
 print("Persisted registration verified after DB pod restart:", items[0]["id"], items[0]["status"])
-'
+' "$REG_ID"
