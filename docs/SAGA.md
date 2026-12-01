@@ -26,7 +26,7 @@ A UNIR adota o padrão **Database-per-Service**: `Engagement`, `Payment` e `Acce
 | `RegistrationConfirmed` | Engagement | `engagement.registration.confirmed.v1` | `access.registration-confirmed` | Access | [contrato](contracts/registration-confirmed-v1.md) |
 | `RefundRequested` | Engagement | `engagement.payment.refund-requested.v1` | `payment.refund-requests` | Payment | [contrato](contracts/refund-flow-v1.md) |
 | `EventCancelled` | Engagement | `engagement.event.cancelled.v1` | `access.registration-confirmed` | Access | [contrato](contracts/event-cancellation-v1.md) |
-| `RegistrationCancelledByEvent` | Engagement | `engagement.registration.cancelled-by-event.v1` | `payment.refund-requests` / cancelamento | Payment | [contrato](contracts/event-cancellation-v1.md) |
+| `RegistrationCancelledByEvent` | Engagement | `engagement.registration.cancelled-by-event.v1` | `payment.registration-cancelled` | Payment | [contrato](contracts/event-cancellation-v1.md) |
 | `RegistrationCancelled` | Engagement | `engagement.registration.cancelled.v1` | `access.registration-confirmed` | Access | [contrato](contracts/registration-cancelled-v1.md) |
 | `RefundSucceeded` | Payment | `payment.refund.succeeded.v1` | `engagement.refund-results` | Engagement | [contrato](contracts/refund-flow-v1.md) |
 | `RefundFailed` | Payment | `payment.refund.failed.v1` | `engagement.refund-results` | Engagement | [contrato](contracts/refund-flow-v1.md) |

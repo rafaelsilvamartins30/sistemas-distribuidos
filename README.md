@@ -120,6 +120,7 @@ Todas as variáveis lidas pelos bootstraps (`scripts/k8s-up.sh` e `scripts/compo
 - **[Qualidade e Pipeline (`docs/QUALITY.md`)](docs/QUALITY.md)** — como rodar a pipeline de qualidade (`make ci`) e o que cada check valida em cada serviço.
 - **[Contratos HTTP e de Mensageria (`docs/contracts/`)](docs/contracts/)** e **[Especificação OpenAPI (`docs/api/openapi.yaml`)](docs/api/openapi.yaml)**.
 - **[Relatório Técnico GCC129 (`docs/relatorio-tecnico-gcc129.md`)](docs/relatorio-tecnico-gcc129.md)**.
+- **[Demonstração pelo terminal e estudo](docs/DEMO.md)** e **[auditoria com evidências](docs/AUDITORIA-GCC129.md)**.
 
 ---
 
