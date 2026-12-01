@@ -39,3 +39,6 @@ an `EVENT`/`OPPORTUNITY` type and the real `record_id` from Engagement. When
 Gemini is not configured, retrieval still runs against Qdrant and returns the
 explicit `FALLBACK_RETRIEVAL_ONLY` status and source references; no generated
 answer or remote cost is claimed.
+
+`fallback_reason` contains a public summary. The service does not copy raw
+provider error text into the response or the fallback answer.

@@ -7,7 +7,6 @@ from typing import Any
 
 from unir_rag.chain import RagQueryResponse, UnirRagChain
 from unir_rag.config import (
-    DEFAULT_GEMINI_MODEL,
     GEMINI_FLASH_INPUT_USD_PER_1M,
     GEMINI_FLASH_OUTPUT_USD_PER_1M,
 )
@@ -59,7 +58,7 @@ BENCHMARK_QUESTIONS_V1: tuple[BenchmarkQuestion, ...] = (
 
 @dataclass(frozen=True)
 class ModeEvaluationRecord:
-    """Captured metrics and factual analysis for a single question and mode (baseline vs rag)."""
+    """Captured metrics and textual signals for manual factual review."""
 
     mode: str
     generation_status: str
@@ -96,23 +95,15 @@ def analyze_response(
     cited_ids = [src.record_id for src in response.sources if src.record_id.lower() in answer_lower]
     matched_keywords = [kw for kw in question.expected_keywords if kw.lower() in answer_lower]
 
-    if response.mode == "baseline":
-        factual_analysis = (
-            "Modo baseline executado sem recuperação vetorial (0 fontes do Qdrant). "
-            "Sem o contexto da UNIR, o modelo não possui acesso aos IDs, prazos e locais reais persistidos no Engagement."
-        )
-        unsupported_note = "Sem fontes recuperadas; qualquer título, data ou URL específica não pode ser verificada contra o catálogo atual da UNIR."
-    else:
-        factual_analysis = (
-            f"Modo RAG recuperou {len(response.sources)} fontes do Qdrant "
-            f"(status={response.generation_status}), citou {len(cited_ids)} ID(s) diretamente "
-            f"e cobriu {len(matched_keywords)}/{len(question.expected_keywords)} termos factuais esperados."
-        )
-        unsupported_note = (
-            "Nenhuma informação fictícia detectada; resposta restrita aos registros recuperados."
-            if response.sources
-            else "Nenhuma fonte recuperada no Qdrant; o serviço informou ausência de evidência."
-        )
+    factual_analysis = (
+        f"Factualidade não avaliada automaticamente. Status: {response.generation_status}. "
+        f"Fontes retornadas: {len(response.sources)}. IDs encontrados no texto: {len(cited_ids)}. "
+        f"Termos esperados encontrados: {len(matched_keywords)}/{len(question.expected_keywords)}."
+    )
+    unsupported_note = (
+        "Verifique cada afirmação contra o catálogo de referência e avalie a relevância das fontes. "
+        "A presença de IDs ou termos no texto não comprova suporte factual."
+    )
 
     return ModeEvaluationRecord(
         mode=response.mode,
@@ -168,7 +159,8 @@ def run_academic_evaluation(
         "benchmarkVersion": "v1",
         "questionCount": len(comparisons),
         "pricingReference": {
-            "model": DEFAULT_GEMINI_MODEL,
+            "model": rag_chain.model_name,
+            "pricingBasis": "static_gemini_flash_reference_rates",
             "inputUsdPer1MTokens": GEMINI_FLASH_INPUT_USD_PER_1M,
             "outputUsdPer1MTokens": GEMINI_FLASH_OUTPUT_USD_PER_1M,
             "formula": "cost_usd = (prompt_tokens / 1_000_000) * 0.15 + (completion_tokens / 1_000_000) * 0.60",
