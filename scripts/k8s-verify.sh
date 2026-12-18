@@ -9,6 +9,12 @@ NAMESPACE="unir"
 INGRESS_URL="http://localhost:${UNIR_K8S_PORT:-18080}"
 EXPECTED_CONTEXT="kind-${UNIR_KIND_CLUSTER:-unir-local}"
 BROKER_INTERRUPTED=false
+CQRS_RUNS="${UNIR_VERIFY_CQRS_RUNS:-1}"
+if [[ ! "$CQRS_RUNS" =~ ^([1-9]|[1-9][0-9]|100)$ ]] ||
+   [[ "$CQRS_RUNS" != 1 && ( "${UNIR_VERIFY_CQRS_ONLY:-false}" != true || "${UNIR_VERIFY_BROKER_OUTAGE:-false}" == true ) ]]; then
+  echo 'UNIR_VERIFY_CQRS_RUNS aceita 1–100; repetições exigem modo CQRS sem falha induzida.' >&2
+  exit 1
+fi
 
 restore_broker() {
   if [[ "$BROKER_INTERRUPTED" == true ]]; then
@@ -59,7 +65,7 @@ assert_outbox_published() {
   local event_id="$1" event_type="$2"
   local result
   result="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
-    "SELECT event_type || '|' || (published_at IS NOT NULL)::text FROM outbox_events WHERE aggregate_id='$event_id' ORDER BY created_at DESC LIMIT 1;")"
+    "SELECT event_type || '|' || (published_at IS NOT NULL)::text FROM outbox_events WHERE aggregate_id='$event_id' AND event_type='$event_type' ORDER BY created_at DESC LIMIT 1;")"
   [[ "$result" == "$event_type|true" ]]
 }
 
@@ -73,6 +79,12 @@ wait_for_outbox_publish() {
   done
   echo "Outbox event $event_type for $event_id was not confirmed by RabbitMQ" >&2
   return 1
+}
+
+outbox_publish_ms() {
+  local event_id="$1" event_type="$2"
+  kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
+    "SELECT round(extract(epoch FROM (published_at - created_at)) * 1000) FROM outbox_events WHERE aggregate_id='$event_id' AND event_type='$event_type';"
 }
 
 echo "=== 1. Checking Kubernetes Pods, Services, PVCs, and Ingress ==="
@@ -229,78 +241,92 @@ if [[ "${UNIR_VERIFY_BROKER_OUTAGE:-false}" == true ]]; then
   kubectl -n "$NAMESPACE" scale deploy/rabbitmq --replicas=0
   kubectl -n "$NAMESPACE" rollout status deploy/rabbitmq --timeout=120s
 fi
-CREATE_STARTED_MS="$(now_ms)"
-CREATE_RESPONSE="$(curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  --data "$CREATE_BODY" "$INGRESS_URL/api/v1/web/events")"
-CREATE_DONE_MS="$(now_ms)"
-CQRS_EVENT_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$CREATE_RESPONSE")"
-INITIAL_TITLE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["title"])' "$CREATE_RESPONSE")"
-POSTGRES_EVENT="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
-  "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
-[[ "$POSTGRES_EVENT" == "0|ACTIVE" ]]
-if [[ "$BROKER_INTERRUPTED" == true ]]; then
-  OUTBOX_ID="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
-    "SELECT id FROM outbox_events WHERE aggregate_id='$CQRS_EVENT_ID' AND event_type='EventProjectionCreated' AND published_at IS NULL;")"
-  [[ "$OUTBOX_ID" =~ ^[0-9a-f-]{36}$ ]]
-  [[ -z "$(mongo_event "$CQRS_EVENT_ID")" ]]
-  echo "Broker stopped: PostgreSQL event committed, Outbox $OUTBOX_ID pending, MongoDB projection absent."
-  restore_broker
-fi
-wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionCreated"
-if [[ -n "${OUTBOX_ID:-}" ]]; then
-  RECOVERED_OUTBOX="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
-    "SELECT count(*) FROM outbox_events WHERE id='$OUTBOX_ID' AND published_at IS NOT NULL;")"
-  [[ "$RECOVERED_OUTBOX" == 1 ]]
-  echo "Broker recovered: same Outbox row $OUTBOX_ID marked published."
-fi
-INITIAL_PROJECTION="$(wait_for_projection "$CQRS_EVENT_ID" 0 ACTIVE "$INITIAL_TITLE")"
-INITIAL_PROJECTED_MS="$(now_ms)"
-echo "Created event in PostgreSQL and MongoDB: $CQRS_EVENT_ID"
-echo "CQRS POST http_ms=$((CREATE_DONE_MS - CREATE_STARTED_MS)) observed_mongo_ms=$((INITIAL_PROJECTED_MS - CREATE_STARTED_MS))"
+POLL_INTERVAL="$(kubectl -n "$NAMESPACE" exec deploy/engagement -- sh -c 'printf "%s" "${OUTBOX_POLL_INTERVAL_MS:-1000}"')"
+echo "CQRS outbox_fixed_delay_ms=$POLL_INTERVAL observer_retry_sleep_ms=500"
+run_cqrs_lifecycle() {
+  CREATE_STARTED_MS="$(now_ms)"
+  CREATE_RESPONSE="$(curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+    --data "$CREATE_BODY" "$INGRESS_URL/api/v1/web/events")"
+  CREATE_DONE_MS="$(now_ms)"
+  CQRS_EVENT_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$CREATE_RESPONSE")"
+  INITIAL_TITLE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["title"])' "$CREATE_RESPONSE")"
+  POSTGRES_EVENT="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
+    "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
+  [[ "$POSTGRES_EVENT" == "0|ACTIVE" ]]
+  if [[ "$BROKER_INTERRUPTED" == true ]]; then
+    OUTBOX_ID="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
+      "SELECT id FROM outbox_events WHERE aggregate_id='$CQRS_EVENT_ID' AND event_type='EventProjectionCreated' AND published_at IS NULL;")"
+    [[ "$OUTBOX_ID" =~ ^[0-9a-f-]{36}$ ]]
+    [[ -z "$(mongo_event "$CQRS_EVENT_ID")" ]]
+    echo "Broker stopped: PostgreSQL event committed, Outbox $OUTBOX_ID pending, MongoDB projection absent."
+    restore_broker
+  fi
+  wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionCreated"
+  if [[ -n "${OUTBOX_ID:-}" ]]; then
+    RECOVERED_OUTBOX="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
+      "SELECT count(*) FROM outbox_events WHERE id='$OUTBOX_ID' AND published_at IS NOT NULL;")"
+    [[ "$RECOVERED_OUTBOX" == 1 ]]
+    echo "Broker recovered: same Outbox row $OUTBOX_ID marked published."
+  fi
+  INITIAL_PROJECTION="$(wait_for_projection "$CQRS_EVENT_ID" 0 ACTIVE "$INITIAL_TITLE")"
+  INITIAL_PROJECTED_MS="$(now_ms)"
+  echo "Created event in PostgreSQL and MongoDB: $CQRS_EVENT_ID"
+  OUTBOX_MS="$(outbox_publish_ms "$CQRS_EVENT_ID" EventProjectionCreated)"
+  [[ "$OUTBOX_MS" =~ ^[0-9]+$ ]]
+  echo "CQRS POST outbox_publish_ms=$OUTBOX_MS http_ms=$((CREATE_DONE_MS - CREATE_STARTED_MS)) observed_mongo_ms=$((INITIAL_PROJECTED_MS - CREATE_STARTED_MS))"
 
-QUEUE_STATS="$(kubectl -n "$NAMESPACE" exec deploy/rabbitmq -- rabbitmqctl list_queues name messages consumers)"
-printf '%s\n' "$QUEUE_STATS" | python3 -c '
+  QUEUE_STATS="$(kubectl -n "$NAMESPACE" exec deploy/rabbitmq -- rabbitmqctl list_queues name messages consumers)"
+  printf '%s\n' "$QUEUE_STATS" | python3 -c '
 import sys
 rows = [line.split() for line in sys.stdin if line.strip()]
 queue = next((row for row in rows if row[0] == "engagement.event-projections"), None)
 assert queue is not None and len(queue) >= 3, rows
 assert int(queue[1]) == 0 and int(queue[2]) >= 1, queue
 print("RabbitMQ event-projection queue drained with consumers:", queue[2])
-'
+  '
 
-UPDATED_TITLE="$INITIAL_TITLE — atualizado"
-UPDATE_STARTED_MS="$(now_ms)"
-curl -fsS -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  --data "$(python3 -c 'import json,sys; print(json.dumps({"title":sys.argv[1]}))' "$UPDATED_TITLE")" \
-  "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" >/dev/null
-UPDATE_DONE_MS="$(now_ms)"
-UPDATED_POSTGRES="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
-  "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
-[[ "$UPDATED_POSTGRES" == "1|ACTIVE" ]]
-wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionUpdated"
-wait_for_projection "$CQRS_EVENT_ID" 1 ACTIVE "$UPDATED_TITLE" >/dev/null
-UPDATED_PROJECTED_MS="$(now_ms)"
-echo "CQRS PATCH http_ms=$((UPDATE_DONE_MS - UPDATE_STARTED_MS)) observed_mongo_ms=$((UPDATED_PROJECTED_MS - UPDATE_STARTED_MS))"
+  UPDATED_TITLE="$INITIAL_TITLE — atualizado"
+  UPDATE_STARTED_MS="$(now_ms)"
+  curl -fsS -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+    --data "$(python3 -c 'import json,sys; print(json.dumps({"title":sys.argv[1]}))' "$UPDATED_TITLE")" \
+    "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" >/dev/null
+  UPDATE_DONE_MS="$(now_ms)"
+  UPDATED_POSTGRES="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
+    "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
+  [[ "$UPDATED_POSTGRES" == "1|ACTIVE" ]]
+  wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionUpdated"
+  wait_for_projection "$CQRS_EVENT_ID" 1 ACTIVE "$UPDATED_TITLE" >/dev/null
+  UPDATED_PROJECTED_MS="$(now_ms)"
+  OUTBOX_MS="$(outbox_publish_ms "$CQRS_EVENT_ID" EventProjectionUpdated)"
+  [[ "$OUTBOX_MS" =~ ^[0-9]+$ ]]
+  echo "CQRS PATCH outbox_publish_ms=$OUTBOX_MS http_ms=$((UPDATE_DONE_MS - UPDATE_STARTED_MS)) observed_mongo_ms=$((UPDATED_PROJECTED_MS - UPDATE_STARTED_MS))"
 
-curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" | python3 -c \
-  'import json,sys; d=json.load(sys.stdin); assert d["title"].endswith("— atualizado"); print("Projected event detail verified:", d["id"], d["status"])'
+  curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" | python3 -c \
+    'import json,sys; d=json.load(sys.stdin); assert d["title"].endswith("— atualizado"); print("Projected event detail verified:", d["id"], d["status"])'
 
-CANCEL_STARTED_MS="$(now_ms)"
-curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
-  "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" >/dev/null
-CANCEL_DONE_MS="$(now_ms)"
-CANCELLED_POSTGRES="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
-  "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
-[[ "$CANCELLED_POSTGRES" == "2|CANCELLED" ]]
-wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionCancelled"
-wait_for_projection "$CQRS_EVENT_ID" 2 CANCELLED "$UPDATED_TITLE" >/dev/null
-CANCEL_PROJECTED_MS="$(now_ms)"
-echo "CQRS DELETE http_ms=$((CANCEL_DONE_MS - CANCEL_STARTED_MS)) observed_mongo_ms=$((CANCEL_PROJECTED_MS - CANCEL_STARTED_MS))"
-kubectl -n "$NAMESPACE" logs deploy/engagement --since=15m | grep -F "Projected event $CQRS_EVENT_ID " || true
-curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" | python3 -c \
-  'import json,sys; d=json.load(sys.stdin); assert d["status"] == "CANCELLED"; print("Historical detail retained after cancellation:", d["id"], d["status"])'
-curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events?page=0&size=100" | python3 -c \
-  'import json,sys; event_id=sys.argv[1]; d=json.load(sys.stdin); assert all(item["id"] != event_id for item in d["items"]); print("Cancelled event excluded from active list")' "$CQRS_EVENT_ID"
+  CANCEL_STARTED_MS="$(now_ms)"
+  curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
+    "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" >/dev/null
+  CANCEL_DONE_MS="$(now_ms)"
+  CANCELLED_POSTGRES="$(kubectl -n "$NAMESPACE" exec deploy/engagement-db -- psql -v ON_ERROR_STOP=1 -U unir -d unir_engagement -Atc \
+    "SELECT version || '|' || status FROM events WHERE id='$CQRS_EVENT_ID';")"
+  [[ "$CANCELLED_POSTGRES" == "2|CANCELLED" ]]
+  wait_for_outbox_publish "$CQRS_EVENT_ID" "EventProjectionCancelled"
+  wait_for_projection "$CQRS_EVENT_ID" 2 CANCELLED "$UPDATED_TITLE" >/dev/null
+  CANCEL_PROJECTED_MS="$(now_ms)"
+  OUTBOX_MS="$(outbox_publish_ms "$CQRS_EVENT_ID" EventProjectionCancelled)"
+  [[ "$OUTBOX_MS" =~ ^[0-9]+$ ]]
+  echo "CQRS DELETE outbox_publish_ms=$OUTBOX_MS http_ms=$((CANCEL_DONE_MS - CANCEL_STARTED_MS)) observed_mongo_ms=$((CANCEL_PROJECTED_MS - CANCEL_STARTED_MS))"
+  kubectl -n "$NAMESPACE" logs deploy/engagement --since=15m | grep -F "Projected event $CQRS_EVENT_ID " || true
+  curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events/$CQRS_EVENT_ID" | python3 -c \
+    'import json,sys; d=json.load(sys.stdin); assert d["status"] == "CANCELLED"; print("Historical detail retained after cancellation:", d["id"], d["status"])'
+  curl -fsS -H "Authorization: Bearer $STUDENT_TOKEN" "$INGRESS_URL/api/v1/web/events?page=0&size=100" | python3 -c \
+    'import json,sys; event_id=sys.argv[1]; d=json.load(sys.stdin); assert all(item["id"] != event_id for item in d["items"]); print("Cancelled event excluded from active list")' "$CQRS_EVENT_ID"
+}
+for run in $(seq 1 "$CQRS_RUNS"); do
+  echo "CQRS sample=$run/$CQRS_RUNS"
+  run_cqrs_lifecycle
+done
 if [[ "${UNIR_VERIFY_CQRS_ONLY:-false}" == true ]]; then
   exit 0
 fi

@@ -539,6 +539,39 @@ def test_academic_evaluation_compares_five_questions_baseline_vs_rag() -> None:
         assert "não comprova suporte factual" in comp["rag"]["unsupported_or_missing_evidence_note"]
 
 
+def test_academic_catalog_control_includes_documents_outside_top_k() -> None:
+    from langchain_core.documents import Document
+
+    from unir_rag.chain import UnirRagChain
+    from unir_rag.evaluation import BENCHMARK_QUESTIONS_V1, run_academic_evaluation
+    from unir_rag.ingestion import KnowledgeBaseIndexer
+
+    catalog = [
+        Document(
+            page_content=f"Título: Evento {i}\nID: evento-{i}",
+            metadata={"record_id": f"evento-{i}", "source_type": "EVENT"},
+        )
+        for i in range(3)
+    ]
+    generator = DeterministicFakeGeminiGenerator()
+    indexer = KnowledgeBaseIndexer(
+        QdrantClient(location=":memory:"), DeterministicMultilingualEmbeddings(), "audit_control"
+    )
+    chain = UnirRagChain(RagConfig(top_k=1), indexer, generator)
+
+    # The empty vector index makes any unintended lookup in catalog mode observable.
+    report = run_academic_evaluation(chain, BENCHMARK_QUESTIONS_V1[:1], catalog=catalog)
+    comparison = report["comparisons"][0]
+    assert generator.calls == 3
+    assert comparison["baseline"]["retrieved_sources"] == []
+    assert comparison["rag"]["retrieved_sources"] == []
+    assert [source["record_id"] for source in comparison["catalog"]["retrieved_sources"]] == [
+        "evento-0",
+        "evento-1",
+        "evento-2",
+    ]
+
+
 def test_extract_response_text_handles_gemini_3_content_blocks() -> None:
     from unir_rag.chain import extract_response_text
 

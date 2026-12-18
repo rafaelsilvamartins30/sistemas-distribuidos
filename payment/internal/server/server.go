@@ -105,9 +105,7 @@ func NewHandlerWithStoreAndVerifier(db DatabasePinger, reader ChargeReader, conf
 				writeError(w, http.StatusForbidden, "PLATFORM_ADMIN role is required")
 				return
 			}
-			handleConfirm(w, r, func(ctx context.Context, regID string, paidAt time.Time) (payment.PaymentConfirmedEvent, error) {
-				return confirmer.ConfirmSimulatedPayment(ctx, regID, paidAt)
-			})
+			handleConfirm(w, r, confirmer.ConfirmSimulatedPayment, nil)
 		})
 
 		if userConfirmer, ok := confirmer.(UserSimulatedPaymentConfirmer); ok {
@@ -119,7 +117,7 @@ func NewHandlerWithStoreAndVerifier(db DatabasePinger, reader ChargeReader, conf
 				handleConfirm(w, r, func(ctx context.Context, regID string, paidAt time.Time) (payment.PaymentConfirmedEvent, error) {
 					// PaidAt is set by Payment's clock; callers must not backdate a simulated payment.
 					return userConfirmer.ConfirmSimulatedPaymentForUser(ctx, regID, userID, time.Time{})
-				})
+				}, simulatedDeclineForUser(confirmer, userID))
 			})
 		}
 	}
@@ -139,10 +137,24 @@ func NewHandlerWithStoreAndVerifier(db DatabasePinger, reader ChargeReader, conf
 	})
 }
 
+func simulatedDeclineForUser(confirmer SimulatedPaymentConfirmer, userID string) func(context.Context, string) error {
+	decliner, ok := confirmer.(interface {
+		DeclineSimulatedPaymentForUser(context.Context, string, string) error
+	})
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context, registrationID string) error {
+		return decliner.DeclineSimulatedPaymentForUser(ctx, registrationID, userID)
+	}
+}
+
 func handleConfirm(w http.ResponseWriter, r *http.Request,
-	confirmFn func(context.Context, string, time.Time) (payment.PaymentConfirmedEvent, error)) {
+	confirmFn func(context.Context, string, time.Time) (payment.PaymentConfirmedEvent, error),
+	declineFn func(context.Context, string) error) {
 	var input struct {
-		PaidAt time.Time `json:"paidAt"`
+		PaidAt          time.Time `json:"paidAt"`
+		SimulateDecline bool      `json:"simulateDecline"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		decoder := json.NewDecoder(io.LimitReader(r.Body, 4096))
@@ -156,11 +168,24 @@ func handleConfirm(w http.ResponseWriter, r *http.Request,
 			return
 		}
 	}
-	confirmed, err := confirmFn(r.Context(), r.PathValue("registrationId"), input.PaidAt)
+	var confirmed payment.PaymentConfirmedEvent
+	var err error
+	registrationID := r.PathValue("registrationId")
+	if input.SimulateDecline {
+		if declineFn == nil || !input.PaidAt.IsZero() {
+			writeError(w, http.StatusBadRequest, "Invalid refusal simulation request")
+			return
+		}
+		err = declineFn(r.Context(), registrationID)
+	} else {
+		confirmed, err = confirmFn(r.Context(), registrationID, input.PaidAt)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, payment.ErrInvalidReference), errors.Is(err, payment.ErrInvalidPaidAt):
 			writeError(w, http.StatusBadRequest, "Invalid confirmation request")
+		case errors.Is(err, payment.ErrPaymentDeclined):
+			writeError(w, http.StatusUnprocessableEntity, "Simulated payment refused")
 		case errors.Is(err, payment.ErrChargeNotFound):
 			writeError(w, http.StatusNotFound, "Charge not found")
 		case errors.Is(err, payment.ErrChargeForbidden):

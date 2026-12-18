@@ -42,9 +42,6 @@ func TestRebuildProjectionPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.ConfirmSimulatedPayment(ctx, originalID, store.now()); err != nil {
-		t.Fatal(err)
-	}
 	snapshot := func(query string) string {
 		t.Helper()
 		var result string
@@ -55,6 +52,25 @@ func TestRebuildProjectionPostgres(t *testing.T) {
 	}
 	const projection = "SELECT jsonb_agg(to_jsonb(c) ORDER BY reference_id)::text FROM charge_projections c"
 	const history = "SELECT string_agg(event_type, ',' ORDER BY aggregate_version, event_type) FROM payment_events"
+	t.Run("refused_attempt_preserves_pending_charge", func(t *testing.T) {
+		const payer = "keycloak-subject-123"
+		const outbox = "SELECT count(*)::text FROM payment_outbox"
+		before, events, messages := snapshot(projection), snapshot(history), snapshot(outbox)
+		if err := store.DeclineSimulatedPaymentForUser(ctx, originalID, "another-user"); !errors.Is(err, ErrChargeForbidden) {
+			t.Fatalf("expected owner check, got %v", err)
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := store.DeclineSimulatedPaymentForUser(ctx, originalID, payer); !errors.Is(err, ErrPaymentDeclined) {
+				t.Fatalf("expected a refusal on attempt %d, got %v", attempt+1, err)
+			}
+		}
+		if snapshot(projection) != before || snapshot(history) != events || snapshot(outbox) != messages {
+			t.Fatal("a refusal must preserve the charge, event history and Outbox")
+		}
+	})
+	if _, err := store.ConfirmSimulatedPayment(ctx, originalID, store.now()); err != nil {
+		t.Fatal(err)
+	}
 	before := snapshot(projection)
 	events := snapshot(history)
 	if events != "ChargeCreated,ChargeCreated,PaymentConfirmed" {

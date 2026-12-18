@@ -1,9 +1,11 @@
-"""Academic evaluation comparing Baseline (no retrieval) vs RAG across 5 benchmark questions."""
+"""Compare RAG with no-context and optional full-catalog controls."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import Any
+
+from langchain_core.documents import Document
 
 from unir_rag.chain import RagQueryResponse, UnirRagChain
 from unir_rag.config import (
@@ -128,15 +130,18 @@ def analyze_response(
 def run_academic_evaluation(
     rag_chain: UnirRagChain,
     questions: tuple[BenchmarkQuestion, ...] = BENCHMARK_QUESTIONS_V1,
+    *,
+    catalog: list[Document] | None = None,
 ) -> dict[str, Any]:
-    """Run all benchmark questions in both Baseline and RAG modes and return the report."""
+    """Run all benchmark questions in the configured comparison modes."""
     comparisons: list[dict[str, Any]] = []
     total_rag_cost = 0.0
     total_baseline_cost = 0.0
+    total_catalog_cost = 0.0
 
     for item in questions:
         baseline_resp = rag_chain.query_baseline(item.question)
-        rag_resp = rag_chain.query(item.question)
+        rag_resp = rag_chain.query(item.question, include_retrieval_scores=catalog is None)
 
         baseline_eval = analyze_response(item, baseline_resp)
         rag_eval = analyze_response(item, rag_resp)
@@ -144,16 +149,26 @@ def run_academic_evaluation(
         total_baseline_cost += baseline_eval.estimated_cost_usd
         total_rag_cost += rag_eval.estimated_cost_usd
 
-        comparisons.append(
-            asdict(
-                QuestionComparisonRecord(
-                    question_id=item.id,
-                    question=item.question,
-                    baseline=baseline_eval,
-                    rag=rag_eval,
-                )
+        comparison = asdict(
+            QuestionComparisonRecord(
+                question_id=item.id,
+                question=item.question,
+                baseline=baseline_eval,
+                rag=rag_eval,
             )
         )
+        if catalog is not None:
+            catalog_eval = analyze_response(item, rag_chain.query_catalog(item.question, catalog))
+            total_catalog_cost += catalog_eval.estimated_cost_usd
+            comparison["catalog"] = asdict(catalog_eval)
+        comparisons.append(comparison)
+
+    total_costs = {
+        "baseline": round(total_baseline_cost, 8),
+        "rag": round(total_rag_cost, 8),
+    }
+    if catalog is not None:
+        total_costs["catalog"] = round(total_catalog_cost, 8)
 
     return {
         "benchmarkVersion": "v1",
@@ -165,9 +180,6 @@ def run_academic_evaluation(
             "outputUsdPer1MTokens": GEMINI_FLASH_OUTPUT_USD_PER_1M,
             "formula": "cost_usd = (prompt_tokens / 1_000_000) * 0.15 + (completion_tokens / 1_000_000) * 0.60",
         },
-        "totalEstimatedCostUsd": {
-            "baseline": round(total_baseline_cost, 8),
-            "rag": round(total_rag_cost, 8),
-        },
+        "totalEstimatedCostUsd": total_costs,
         "comparisons": comparisons,
     }

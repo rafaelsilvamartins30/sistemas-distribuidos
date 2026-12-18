@@ -469,6 +469,37 @@ func (s *Store) ConfirmSimulatedPaymentForUser(ctx context.Context, registration
 	return s.ConfirmSimulatedPayment(ctx, registrationID, requestedPaidAt)
 }
 
+// DeclineSimulatedPaymentForUser models a refused attempt on a reusable PIX charge.
+func (s *Store) DeclineSimulatedPaymentForUser(ctx context.Context, registrationID, payerUserID string) error {
+	if !uuidPattern.MatchString(registrationID) {
+		return ErrInvalidReference
+	}
+	var owner, status, provider string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT payer_user_id, status, provider FROM charge_projections
+		WHERE reference_type = $1 AND reference_id = $2
+	`, RegistrationReferenceType, strings.ToLower(registrationID)).Scan(&owner, &status, &provider)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrChargeNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("load charge for refused attempt: %w", err)
+	}
+	if owner != payerUserID {
+		return ErrChargeForbidden
+	}
+	if provider != (SimulatedPixProvider{}).Name() {
+		return ErrNotSimulated
+	}
+	if status != pendingStatus {
+		return ErrChargeNotPending
+	}
+	return ErrPaymentDeclined
+}
+
+// ErrPaymentDeclined indicates an unsuccessful attempt that did not settle the charge.
+var ErrPaymentDeclined = errors.New("simulated payment declined")
+
 // ConfirmSimulatedPayment explicitly settles a pending simulated charge. It is
 // only exposed through the local/test HTTP handler; the transaction keeps the
 // Event Store, projection and integration Outbox consistent.

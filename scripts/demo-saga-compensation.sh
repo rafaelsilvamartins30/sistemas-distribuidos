@@ -170,7 +170,17 @@ print(max(0, math.ceil((deadline - datetime.datetime.now(datetime.timezone.utc))
   exit 1
 fi
 
-echo "==> 7. Confirmando pagamento PIX simulado (Payment -> RabbitMQ -> Engagement -> Access)..."
+echo "==> 7. Simulando recusa antes de tentar novamente..."
+DECLINE_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+  "$GATEWAY_URL/api/v1/web/payments/$REG_ID/confirm" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"simulateDecline":true}')"
+[[ "$DECLINE_STATUS" == 422 ]]
+[[ "$(charge_state)" == PENDING ]]
+[[ "$(ticket_state)" == 'PENDING_PAYMENT  True' ]]
+echo "    Recusa HTTP 422: cobrança PENDING, inscrição PENDING_PAYMENT e credencial ausente."
+
+echo "==> 8. Confirmando pagamento PIX simulado (Payment -> RabbitMQ -> Engagement -> Access)..."
 curl -fsS -X POST "$GATEWAY_URL/api/v1/web/payments/$REG_ID/confirm" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{}' >/dev/null
@@ -190,7 +200,7 @@ if [[ "$HAS_TICKET" != 'true' ]]; then
   exit 1
 fi
 
-echo "==> 8. Provocando COMPENSAÇÃO: cancelando o evento pago..."
+echo "==> 9. Provocando COMPENSAÇÃO: cancelando o evento pago..."
 curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" "$GATEWAY_URL/api/v1/web/events/$EVENT_ID" >/dev/null
 echo "    Evento cancelado. Aguardando estorno automático (RefundRequested -> Payment -> REFUNDED)..."
 

@@ -28,7 +28,7 @@ Serviço de domínio responsável pelo **ciclo de vida de cobranças e estornos*
 
 - `GET /health` — conectividade com `payment-db`.
 - `GET /api/v1/payments/me` — lista as cobranças do titular do JWT (validação RS256 completa).
-- `POST /api/v1/payments/{registrationId}/confirm` — confirma cobrança PIX simulada do próprio usuário (usa o relógio do servidor para `paidAt`).
+- `POST /api/v1/payments/{registrationId}/confirm` — confirma cobrança PIX simulada do próprio usuário e usa o relógio do servidor para `paidAt`. Envie `{"simulateDecline":true}` para simular a recusa de uma tentativa. O HTTP 422 mantém a cobrança pendente e preserva o histórico financeiro e a Outbox.
 - **Contratos detalhados:**
   - [Saga Coreografada (Pagamentos, Confirmação e Estorno)](../docs/SAGA.md)
   - [RegistrationPaymentRequested v1](../docs/contracts/registration-payment-requested-v1.md)

@@ -205,6 +205,55 @@ fn registration_cancelled(
 
 #[tokio::test]
 #[ignore = "requires ACCESS_TEST_DATABASE_URL pointing to an isolated PostgreSQL database"]
+async fn failed_credential_insert_rolls_back_and_redelivery_issues_one_credential() {
+    let pool = test_pool().await;
+    let registration_id = Uuid::new_v4();
+    let event_id = Uuid::new_v4();
+    let body = message(registration_id, event_id, Uuid::new_v4(), true);
+    let constraint = format!("fault_{}", registration_id.simple());
+    // Both interpolated values are generated locally from a UUID.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE attendance_entries ADD CONSTRAINT {constraint} \
+         CHECK (registration_id <> '{registration_id}'::uuid) NOT VALID"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let failure = process_message(&pool, &body).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE attendance_entries DROP CONSTRAINT {constraint}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        failure,
+        Err(access::attendance::ProcessError::Database(_))
+    ));
+    let seen: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM processed_registrations WHERE registration_id = $1)",
+    )
+    .bind(registration_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!seen);
+
+    process_message(&pool, &body).await.unwrap();
+    process_message(&pool, &body).await.unwrap();
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM attendance_entries WHERE registration_id = $1")
+            .bind(registration_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(statuses, ["ELIGIBLE"]);
+    cleanup(&pool, registration_id, event_id).await;
+}
+
+#[tokio::test]
+#[ignore = "requires ACCESS_TEST_DATABASE_URL pointing to an isolated PostgreSQL database"]
 async fn repeated_message_and_registration_create_one_session_and_one_eligible_entry() {
     let pool = test_pool().await;
     let registration_id = Uuid::new_v4();

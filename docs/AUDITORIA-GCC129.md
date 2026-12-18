@@ -109,3 +109,19 @@ A `StructuredTool` `search_live_events` passou a ser vinculada diretamente ao mo
 | §8.3 | A observação histórica é aproximadamente 891 ms e inclui HTTP. | Manter a ressalva. Ao adicionar medições, explicitar início, fim, frequência de consulta e número de amostras. |
 | §8.5 | A comparação de cinco perguntas é descrita como exploratória. | Informar que na rodada histórica (`gemini-3.5-flash`) apenas Q1 e Q4 produziram gerações nos dois modos, e que na rodada posterior o provedor devolveu `503`/`504`/`429` (evidenciando resiliência/fallback). Incluir a nova bateria completa com `gemini-3.5-flash-lite` (5/5 pares `GENERATED` sobre catálogo fictício de 5 registros + validação real de `bind_tools` com `search_live_events`), apresentando a avaliação factual manual (incluindo a omissão parcial em Q1 e as abstenções corretas em Q2, Q4 e Q5) e os custos/latências medidos. |
 | Referência [7] | Branch `develop`. | Identificar o commit efetivamente usado em cada medição e referenciar a revisão auditada em `main` quando descrever a implementação atual. |
+
+## Verificação após o feedback
+
+A Saga foi reproduzida no cluster kind isolado `unir-review-feedback`, com a imagem atualizada do Payment e os demais serviços de demonstração. A inscrição `f0fcb5bb-b0b6-401e-bd6f-2b2923591ec5` recebeu uma recusa PIX simulada (HTTP 422), preservou `PENDING_PAYMENT` e a cobrança `PENDING` e permaneceu sem credencial. A tentativa seguinte confirmou a inscrição. Uma restrição temporária no PostgreSQL do Access, aplicada apenas a essa inscrição, forçou a falha de emissão. Com a inscrição em `CONFIRMED`, o Access registrou erro de banco e a consulta confirmou ausência de credencial e do marcador de idempotência. Ao remover a restrição, a reentrega produziu a credencial `ELIGIBLE`. O cancelamento institucional encerrou a Saga com `CANCELLED_BY_EVENT`, `REFUNDED` e credencial `CANCELLED`. O teste de integração do Access também verifica que duas entregas após a recuperação deixam exatamente uma credencial.
+
+A bateria RAG V2 foi exercitada com geração de teste e completou os três modos nas 15 perguntas. A exportação apresentou 30 respostas sem identificação do modo e o relatório conservou a chave da revisão. Os testes validam a preparação dos prompts, a diferença entre catálogo integral e os três resultados da busca, e a exportação. A avaliação factual por revisores independentes com respostas do Gemini segue pendente.
+
+No mesmo cluster, `UNIR_VERIFY_CQRS_ONLY=true UNIR_VERIFY_CQRS_RUNS=20 make k8s-verify` concluiu 20 ciclos consecutivos de criação, atualização e cancelamento (60 operações, sem carga concorrente induzida). O agendador da Outbox usou espera de 1.000 ms entre rodadas. A sondagem do verificador aguardou 500 ms entre tentativas, além do custo de cada consulta. O verificador procura a publicação pelo tipo de evento, pois um cancelamento pode gerar mais de uma mensagem para o mesmo agregado.
+
+| Operação | Amostras | HTTP em ms | Criação até publicação da Outbox em ms | Primeira observação no MongoDB em ms |
+| --- | ---: | ---: | ---: | ---: |
+| POST | 20 | 47,5 (36–98) | 367,5 (10–1009) | 1130,5 (518–2094) |
+| PATCH | 20 | 70,5 (60–170) | 600,5 (34–984) | 1292 (507–1829) |
+| DELETE | 20 | 42 (36–67) | 332,5 (17–999) | 1106,5 (457–1926) |
+
+As células apresentam mediana e intervalo mínimo–máximo. A coluna de publicação inclui a espera no agendador e a confirmação do RabbitMQ. A coluna de observação começa antes do comando HTTP e inclui as sondagens intermediárias. As medidas descrevem a execução local e não isolam a latência do broker.

@@ -328,6 +328,8 @@ class UnirRagChain:
         source_type: str | None = None,
         use_live_tool: bool = False,
         bearer_token: str | None = None,
+        *,
+        include_retrieval_scores: bool = True,
     ) -> RagQueryResponse:
         return self._lcel_chain.invoke(
             {
@@ -337,6 +339,7 @@ class UnirRagChain:
                 "source_type": source_type,
                 "use_live_tool": use_live_tool,
                 "bearer_token": bearer_token,
+                "include_retrieval_scores": include_retrieval_scores,
             }
         )
 
@@ -352,6 +355,12 @@ class UnirRagChain:
             }
         )
 
+    def query_catalog(self, question: str, catalog: list[Document]) -> RagQueryResponse:
+        """Evaluate generation with the full catalog and no vector search."""
+        return self._lcel_chain.invoke(
+            {"question": question.strip(), "mode": "catalog", "catalog": catalog}
+        )
+
     def _retrieve_and_prepare(self, state: dict[str, Any]) -> dict[str, Any]:
         started = time.perf_counter()
         question: str = state["question"]
@@ -361,7 +370,9 @@ class UnirRagChain:
         retrieved: list[tuple[Document, float]] = []
         live_tools: list[Any] = []
 
-        if mode == "rag":
+        if mode == "catalog":
+            retrieved = [(doc, 0.0) for doc in state["catalog"]]
+        elif mode == "rag":
             retrieved = self._indexer.search(
                 query=question,
                 top_k=top_k,
@@ -411,7 +422,8 @@ class UnirRagChain:
                 )
             )
             truncated = doc.page_content[: self._config.max_chars_per_doc]
-            context_blocks.append(f"--- Fonte #{idx} (score={score:.4f}) ---\n{truncated}")
+            score_label = f" (score={score:.4f})" if state.get("include_retrieval_scores") else ""
+            context_blocks.append(f"--- Fonte #{idx}{score_label} ---\n{truncated}")
 
         if mode == "baseline":
             system_prompt = SYSTEM_INSTRUCTIONS_BASELINE

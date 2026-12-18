@@ -192,6 +192,28 @@ func (s *stubUserStore) ConfirmSimulatedPaymentForUser(_ context.Context, regist
 	return s.result, s.err
 }
 
+func (s *stubUserStore) DeclineSimulatedPaymentForUser(_ context.Context, registrationID, payerUserID string) error {
+	s.registrationID = registrationID
+	s.userID = payerUserID
+	return payment.ErrPaymentDeclined
+}
+
+func TestRefusedAttemptDoesNotInvokeConfirmation(t *testing.T) {
+	fixture := newJWTFixture(t)
+	store := &stubUserStore{}
+	handler := server.NewHandlerWithStoreAndVerifier(stubPinger{}, store, store, fixture.verifier)
+	registrationID := "550e8400-e29b-41d4-a716-446655440002"
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/payments/"+registrationID+"/confirm",
+		strings.NewReader(`{"simulateDecline":true}`))
+	request.Header.Set("Authorization", "Bearer "+fixture.token(t, validClaims("user-42")))
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnprocessableEntity || store.registrationID != registrationID || store.userID != "user-42" {
+		t.Fatalf("expected refusal for the authenticated owner, got %d: %s", response.Code, response.Body.String())
+	}
+}
+
 func TestUserPaymentsListAndConfirmRoutes(t *testing.T) {
 	fixture := newJWTFixture(t)
 	store := &stubUserStore{
